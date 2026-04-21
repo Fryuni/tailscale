@@ -905,6 +905,33 @@ func TestCheckTag(t *testing.T) {
 	}
 }
 
+func TestAppProtoValid(t *testing.T) {
+	tests := []struct {
+		actionType ServiceActionType
+		want       bool
+	}{
+		{ServiceActionTypeCockroachDB, true},
+		{ServiceActionTypeHTTP, true},
+		{ServiceActionTypeKubernetes, true},
+		{ServiceActionTypeMongoDB, true},
+		{ServiceActionTypeMySQL, true},
+		{ServiceActionTypePostgreSQL, true},
+		{ServiceActionTypeSSH, true},
+		{ServiceActionTypeTCP, true},
+		{"", false},
+		{"ftp", false},
+		{"https", false},
+		{"unknown", false},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.actionType), func(t *testing.T) {
+			if got := tt.actionType.Valid(); got != tt.want {
+				t.Errorf("ServiceActionType(%q).Valid() = %v, want %v", tt.actionType, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDisplayMessageEqual(t *testing.T) {
 	type test struct {
 		name      string
