@@ -4,6 +4,7 @@
 package vmtest_test
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -300,6 +301,40 @@ func TestSubnetRouterAndExitNode(t *testing.T) {
 				t.Fatalf("expected source %q in response, got %q", tc.wantSrc, body)
 			}
 		})
+	}
+}
+
+// TestTaildrop verifies that one Ubuntu node can send a file to another
+// Ubuntu node via Taildrop, and the receiver gets the same content.
+//
+// Topology: two Ubuntu nodes, each behind its own EasyNAT, both joined to the
+// tailnet. The sender runs `tailscale file cp` to push to the receiver's
+// Tailscale IP; the receiver then runs `tailscale file get --wait` to fetch
+// it.
+func TestTaildrop(t *testing.T) {
+	env := vmtest.New(t)
+
+	senderNet := env.AddNetwork("1.0.0.1", "192.168.1.1/24", vnet.EasyNAT)
+	receiverNet := env.AddNetwork("2.0.0.1", "192.168.2.1/24", vnet.EasyNAT)
+
+	sender := env.AddNode("sender", senderNet,
+		vmtest.OS(vmtest.Ubuntu2404))
+	receiver := env.AddNode("receiver", receiverNet,
+		vmtest.OS(vmtest.Ubuntu2404))
+
+	env.Start()
+
+	const filename = "hello.txt"
+	want := []byte("hello world this is a Taildrop test\n")
+
+	env.SendTaildropFile(sender, receiver, filename, want)
+
+	gotName, gotContent := env.RecvTaildropFile(t.Context(), receiver)
+	if gotName != filename {
+		t.Errorf("received name = %q; want %q", gotName, filename)
+	}
+	if !bytes.Equal(gotContent, want) {
+		t.Errorf("received content = %q; want %q", gotContent, want)
 	}
 }
 
