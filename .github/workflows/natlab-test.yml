@@ -102,15 +102,15 @@ jobs:
         # single-test-per-matrix-job model. They stay runnable locally.
         run: |
           set -euo pipefail
-          exclude='^(TestGrid)$'
+          exclude='^(TestGrid|TestVnetPerf.*)$'
           tmp=$(mktemp)
           for pkg_dir in tstest/natlab/vmtest tstest/integration/nat; do
             pkg="./${pkg_dir}/"
             for f in "${pkg_dir}"/*_test.go; do
               [ -e "$f" ] || continue
-              grep -hE '^func Test[A-Z][A-Za-z0-9_]*\(t \*testing\.T\)' "$f" \
+              { grep -hE '^func Test[A-Z][A-Za-z0-9_]*\(t \*testing\.T\)' "$f" || true; } \
                 | sed -E 's/^func (Test[A-Za-z0-9_]+).*/\1/' \
-                | grep -vE "$exclude" \
+                | { grep -vE "$exclude" || true; } \
                 | while read -r t; do
                     jq -nc --arg pkg "$pkg" --arg test "$t" \
                       '{pkg: $pkg, test: $test}' >> "$tmp"

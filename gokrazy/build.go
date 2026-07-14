@@ -10,47 +10,81 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"strings"
 	"time"
+
+	"tailscale.com/gokrazy/mkfs"
 )
 
 var (
-	app    = flag.String("app", "tsapp", "appliance name; one of the subdirectories of gokrazy/")
-	bucket = flag.String("bucket", "tskrazy-import", "S3 bucket to upload disk image to while making AMI")
-	build  = flag.Bool("build", false, "if true, just build locally and stop, without uploading")
-	gaf    = flag.Bool("gaf", false, "if true, build a gokrazy archive format file instead of a full disk image")
+	app     = flag.String("app", "tsapp", "appliance name; one of the subdirectories of gokrazy/")
+	bucket  = flag.String("bucket", "tskrazy-import", "S3 bucket to upload disk image to while making AMI")
+	build   = flag.Bool("build", false, "if true, just build locally and stop, without uploading")
+	gaf     = flag.Bool("gaf", false, "if true, build a gokrazy archive format file instead of a full disk image")
+	jsonOut = flag.Bool("json", false, "emit one machine-readable JSON result line to stdout")
+	region  = flag.String("region", "", "AWS region for import+register; default us-east-1 (honors $AWS_REGION)")
 )
 
-func findMkfsExt4() (string, error) {
-	tries := []string{
-		"/opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4",
-		"/sbin/mkfs.ext4",
+// awsRegion is the resolved AWS region used for every aws invocation. Set once
+// in main from resolveRegion.
+var awsRegion string
+
+// result is the machine-readable output printed to stdout when --json is set.
+// Fields are populated as the run progresses; per docs/cli.md, existing fields
+// keep their meaning and consumers must tolerate new ones.
+type result struct {
+	App      string `json:"app"`
+	Arch     string `json:"arch"`
+	Name     string `json:"name,omitempty"`
+	Image    string `json:"image,omitempty"`
+	GAF      string `json:"gaf,omitempty"`
+	Region   string `json:"region,omitempty"`
+	Snapshot string `json:"snapshot,omitempty"`
+	AMI      string `json:"ami,omitempty"`
+}
+
+var res result
+
+// baseImageSizeBytes is the size of the disk image we ask monogok to
+// produce (and that the AWS AMI import expects). It has to be large
+// enough to fit gokrazy's standard partition layout (see
+// github.com/bradfitz/monogok/disklayout):
+//
+//	  4 MiB gap before the first partition
+//	100 MiB boot      (FAT)
+//	500 MiB root A    (squashfs; the partition OTA updates write into)
+//	500 MiB root B    (squashfs)
+//	 ~96 MiB /perm    (ext4; rest of the disk minus the secondary GPT)
+//
+// Bump this to give /perm more room (and to make the produced .img
+// file larger). The same value is passed to monogok via
+// --target_storage_bytes and to mkfs.Perm so the GPT and the ext4
+// inside it agree on the disk's size.
+//
+// imageSizeBytesFor may round this up; callers should use that helper
+// instead of this constant.
+const baseImageSizeBytes = 1258299392
+
+// imageSizeBytesFor returns the disk image size to use for app. For Raspberry
+// Pi appliances the size is rounded up to the next power of two because
+// qemu-system-aarch64's raspi3b machine rejects SD card images whose size
+// isn't a power of two.
+func imageSizeBytesFor(app string) int64 {
+	if !strings.HasPrefix(app, "tsapp-pi.") {
+		return baseImageSizeBytes
 	}
-	for _, p := range tries {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
+	n := int64(1)
+	for n < baseImageSizeBytes {
+		n <<= 1
 	}
-	p, err := exec.LookPath("mkfs.ext4")
-	if err == nil {
-		return p, nil
-	}
-	if runtime.GOOS == "darwin" {
-		return "", errors.New("no mkfs.ext4 found; run `brew install e2fsprogs`")
-	}
-	return "", errors.New("No mkfs.ext4 found on system")
+	return n
 }
 
 var conf gokrazyConfig
@@ -93,11 +127,16 @@ func main() {
 		log.Fatalf("config.json GOARCH %q must be amd64 or arm64", conf.GOARCH())
 	}
 
+	awsRegion = resolveRegion(*region, os.Getenv("AWS_REGION"))
+	res.App = *app
+	res.Arch = awsArch(conf.GOARCH())
+
 	if err := buildImage(); err != nil {
 		log.Fatalf("build image: %v", err)
 	}
 	if *build || *gaf {
 		log.Printf("built. stopping.")
+		emitJSON()
 		return
 	}
 
@@ -114,12 +153,53 @@ func main() {
 		log.Fatalf("waitForImportSnapshot(%v): %v", importTask, err)
 	}
 	log.Printf("snap ID: %v", snapID)
+	res.Snapshot = snapID
+	res.Region = awsRegion
 
-	ami, err := makeAMI(fmt.Sprintf(*app+"-%d", time.Now().Unix()), snapID)
+	res.Name = amiName(*app)
+	ami, err := makeAMI(res.Name, snapID)
 	if err != nil {
 		log.Fatalf("makeAMI: %v", err)
 	}
 	log.Printf("made AMI: %v", ami)
+	res.AMI = ami
+	emitJSON()
+}
+
+// awsArch maps a Go GOARCH to the AWS EC2 --architecture value.
+func awsArch(goarch string) string {
+	switch goarch {
+	case "arm64":
+		return "arm64"
+	case "amd64":
+		return "x86_64"
+	}
+	return ""
+}
+
+// resolveRegion picks the AWS region: an explicit --region wins, then
+// $AWS_REGION, then us-east-1 (where the Marketplace Catalog API and its
+// source AMI live).
+func resolveRegion(flagVal, env string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	if env != "" {
+		return env
+	}
+	return "us-east-1"
+}
+
+// emitJSON writes the result as one JSON line to stdout when --json is set.
+// Everything else in this program goes to stderr, so stdout is a clean data
+// channel for scripts.
+func emitJSON() {
+	if !*jsonOut {
+		return
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(&res); err != nil {
+		log.Fatalf("encoding json result: %v", err)
+	}
 }
 
 func buildImage() error {
@@ -141,59 +221,81 @@ func buildImage() error {
 		args = append(args,
 			"overwrite",
 			"--full", filepath.Join(dir, *app+".img"),
-			"--target_storage_bytes=1258299392",
+			fmt.Sprintf("--target_storage_bytes=%d", imageSizeBytesFor(*app)),
 		)
 	}
 
-	var buf bytes.Buffer
 	cmd := exec.Command("go", args...)
 	cmd.Dir = filepath.Join(dir, *app)
-	cmd.Stdout = io.MultiWriter(os.Stdout, &buf)
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return err
 	}
 	if *gaf {
+		res.GAF = filepath.Join(dir, *app+".gaf")
 		return nil
 	}
 
-	mkfs, err := findMkfsExt4()
+	imgPath := filepath.Join(dir, *app+".img")
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
 	if err != nil {
-		return err
+		return fmt.Errorf("open %s: %w", imgPath, err)
 	}
-
-	// monogok overwrite emits a line of text saying how to run mkfs.ext4
-	// to create the ext4 /perm filesystem. Parse that and run it.
-	// The regexp is tight to avoid matching if the command changes,
-	// to force us to check it's still correct/safe. But it shouldn't
-	// change on its own because we pin the monogok version in our go.mod.
-	//
-	// TODO(bradfitz): emit this in a machine-readable way from monogok.
-	rx := regexp.MustCompile(`(?m)/mkfs.ext4 (-F) (-E) (offset=\d+) (\S+) (\d+)\s*?$`)
-	m := rx.FindStringSubmatch(buf.String())
-	if m == nil {
-		return fmt.Errorf("found no ext4 instructions in output")
+	defer f.Close()
+	if err := mkfs.Perm(f, imageSizeBytesFor(*app)); err != nil {
+		return fmt.Errorf("formatting /perm in %s: %v", imgPath, err)
 	}
-
-	log.Printf("Running %s %q ...", mkfs, m[1:])
-	out, err := exec.Command(mkfs, m[1:]...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("error running %v: %v, %s", mkfs, err, out)
-	}
-	log.Printf("Success.")
-
+	log.Printf("Wrote ext4 /perm filesystem to %s.", imgPath)
+	res.Image = imgPath
 	return nil
 }
 
+// amiName returns a deterministic AMI name derived from git: on a tagged commit
+// it's <app>-<tag> (releases); otherwise <app>-<git describe>-<unixtime> for
+// ad-hoc builds. If git is unavailable it falls back to <app>-<unixtime>.
+func amiName(app string) string {
+	exact, _ := gitOutput("describe", "--exact-match", "--tags", "HEAD")
+	describe, _ := gitOutput("describe", "--tags", "--always", "--dirty")
+	return amiNameFrom(app, exact, describe, time.Now().Unix())
+}
+
+// amiNameFrom is the pure decision behind amiName, split out for testing.
+func amiNameFrom(app, exactTag, describe string, now int64) string {
+	if exactTag != "" {
+		return app + "-" + exactTag
+	}
+	if describe != "" {
+		return fmt.Sprintf("%s-%s-%d", app, describe, now)
+	}
+	return fmt.Sprintf("%s-%d", app, now)
+}
+
+// gitOutput runs git with args and returns trimmed stdout, or an error (e.g. no
+// git, not a repo, or the ref doesn't match).
+func gitOutput(args ...string) (string, error) {
+	out, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// awsCmd builds an aws command with the resolved --region prepended so every
+// call targets the same region deterministically.
+func awsCmd(args ...string) *exec.Cmd {
+	return exec.Command("aws", append([]string{"--region", awsRegion}, args...)...)
+}
+
 func copyToS3() error {
-	cmd := exec.Command("aws", "s3", "cp", *app+".img", "s3://"+*bucket+"/")
-	cmd.Stdout = os.Stdout
+	cmd := awsCmd("s3", "cp", *app+".img", "s3://"+*bucket+"/")
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }
 
 func startImportSnapshot() (importTaskID string, err error) {
-	out, err := exec.Command("aws", "ec2", "import-snapshot", "--disk-container", "Url=s3://"+*bucket+"/"+*app+".img").CombinedOutput()
+	out, err := awsCmd("ec2", "import-snapshot", "--disk-container", "Url=s3://"+*bucket+"/"+*app+".img").CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("import snapshot: %v: %s", err, out)
 	}
@@ -244,7 +346,7 @@ func startImportSnapshot() (importTaskID string, err error) {
 
 func waitForImportSnapshot(importTaskID string) (snapID string, err error) {
 	for {
-		out, err := exec.Command("aws", "ec2", "describe-import-snapshot-tasks", "--import-task-ids", importTaskID).CombinedOutput()
+		out, err := awsCmd("ec2", "describe-import-snapshot-tasks", "--import-task-ids", importTaskID).CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("describe import snapshot tasks: %v: %s", err, out)
 		}
@@ -295,23 +397,28 @@ func waitForImportSnapshot(importTaskID string) (snapID string, err error) {
 }
 
 func makeAMI(name, ebsSnapID string) (ami string, err error) {
-	var arch string
+	var arch, bootMode string
 	switch conf.GOARCH() {
 	case "arm64":
-		arch = "arm64"
+		// arm64 instances boot UEFI-only; "uefi-preferred" is rejected.
+		arch, bootMode = "arm64", "uefi"
 	case "amd64":
-		arch = "x86_64"
+		arch, bootMode = "x86_64", "uefi-preferred"
 	default:
 		return "", fmt.Errorf("unknown arch %q", conf.GOARCH())
 	}
-	out, err := exec.Command("aws", "ec2", "register-image",
+	out, err := awsCmd("ec2", "register-image",
 		"--name", name,
 		"--architecture", arch,
-		"--root-device-name", "/dev/sda",
+		// register-image defaults to paravirtual; arm64 rejects that
+		// ("supports HVM AMIs only") and amd64 would produce an image that
+		// won't boot on Nitro. Both need HVM.
+		"--virtualization-type", "hvm",
+		"--root-device-name", "/dev/sda1",
 		"--ena-support",
 		"--imds-support", "v2.0",
-		"--boot-mode", "uefi-preferred",
-		"--block-device-mappings", "DeviceName=/dev/sda,Ebs={SnapshotId="+ebsSnapID+"}").CombinedOutput()
+		"--boot-mode", bootMode,
+		"--block-device-mappings", "DeviceName=/dev/sda1,Ebs={SnapshotId="+ebsSnapID+"}").CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("register image: %v: %s", err, out)
 	}

@@ -9,7 +9,6 @@ import (
 	"net/netip"
 
 	"tailscale.com/types/key"
-	"tailscale.com/types/logid"
 )
 
 // Clone makes a deep copy of Config.
@@ -21,7 +20,6 @@ func (src *Config) Clone() *Config {
 	dst := new(Config)
 	*dst = *src
 	dst.Addresses = append(src.Addresses[:0:0], src.Addresses...)
-	dst.DNS = append(src.DNS[:0:0], src.DNS...)
 	if src.Peers != nil {
 		dst.Peers = make([]Peer, len(src.Peers))
 		for i := range dst.Peers {
@@ -33,16 +31,9 @@ func (src *Config) Clone() *Config {
 
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _ConfigCloneNeedsRegeneration = Config(struct {
-	PrivateKey     key.NodePrivate
-	Addresses      []netip.Prefix
-	MTU            uint16
-	DNS            []netip.Addr
-	Peers          []Peer
-	NetworkLogging struct {
-		NodeID             logid.PrivateID
-		DomainID           logid.PrivateID
-		LogExitFlowEnabled bool
-	}
+	PrivateKey key.NodePrivate
+	Addresses  []netip.Prefix
+	Peers      []Peer
 }{})
 
 // Clone makes a deep copy of Peer.
